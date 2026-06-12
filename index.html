@@ -1,0 +1,816 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stick Fighter — 火柴人格斗</title>
+<style>
+  html,body{margin:0;height:100%;background:#0d0f14;color:#cfd6e4;
+    font-family:-apple-system,Segoe UI,Roboto,"PingFang SC","Microsoft YaHei",sans-serif;}
+  #wrap{display:flex;flex-direction:column;align-items:center;justify-content:center;
+    min-height:100%;gap:10px;padding:14px 0;box-sizing:border-box;}
+  canvas{background:#11151d;border-radius:8px;box-shadow:0 10px 40px rgba(0,0,0,.5);
+    image-rendering:auto;max-width:98vw;height:auto;}
+  .legend{font-size:12.5px;line-height:1.7;opacity:.82;text-align:center;max-width:960px;}
+  .legend b{color:#7fd1ff;}
+  .legend .k{display:inline-block;background:#1c2330;border:1px solid #2e3a4d;border-radius:4px;
+    padding:1px 6px;margin:0 1px;color:#e6edf7;font-size:11.5px;}
+  .legend .sep{color:#3a4759;margin:0 8px;}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="960" height="540"></canvas>
+  <div class="legend">
+    <div>
+      <b>P1</b>(蓝) 移动 <span class="k">A</span><span class="k">D</span> 跳 <span class="k">W</span> 蹲 <span class="k">S</span>
+      &nbsp; 轻 <span class="k">F</span> 重 <span class="k">G</span>
+      &nbsp; 波动 <span class="k">↓↘→</span>+攻击 &nbsp; 升龙 <span class="k">→↓↘</span>+攻击
+    </div>
+    <div>
+      <b>P2</b>(红) 移动 <span class="k">←</span><span class="k">→</span> 跳 <span class="k">↑</span> 蹲 <span class="k">↓</span>
+      &nbsp; 轻 <span class="k">K</span> 重 <span class="k">L</span> &nbsp;(同样支持搓招)
+    </div>
+    <div>
+      <span class="sep">·</span>按住后退方向格挡(下蹲挡下段，站立挡跳入)
+      <span class="sep">|</span><span class="k">P</span> 切换 P2 人类/AI
+      <span class="sep">|</span><span class="k">1</span><span class="k">2</span><span class="k">3</span> AI难度
+      <span class="sep">|</span><span class="k">B</span> 判定框
+      <span class="sep">|</span><span class="k">Enter</span> 重开
+    </div>
+  </div>
+</div>
+<script>
+(function(){
+'use strict';
+
+/* ============================================================ *
+ *  常量
+ * ============================================================ */
+const W=960, H=540, GROUND_Y=470;
+const WALK=2.5, JUMP_V=11.2, JUMP_H=3.3, GRAVITY=0.56, LAUNCH_VY=10.5;
+const BODY_HALF=23, STAGE_L=46, STAGE_R=914;
+const BUF=24, MOTION_WIN=12, MAXHP=400;
+
+const S={IDLE:'idle',WALK_FWD:'walkF',WALK_BACK:'walkB',CROUCH:'crouch',
+  JUMP_RISE:'jumpR',JUMP_FALL:'jumpF',ATTACK:'attack',HITSTUN:'hit',
+  BLOCKSTUN:'bstun',KNOCKDOWN:'kd',WAKEUP:'wake'};
+
+const clamp=(v,a,b)=>v<a?a:v>b?b:v;
+
+/* ============================================================ *
+ *  帧数据(纯数据)  startup/active/recovery 以帧计
+ * ============================================================ */
+const FrameData={
+  stand_lp:{startup:3,active:2,recovery:7,hitbox:{x:34,y:-122,w:34,h:22},
+    damage:16,hitstun:13,blockstun:9,pushbackHit:3,pushbackBlock:5,
+    height:'mid',hitstop:6,cancelableInto:['hadoken','shoryuken']},
+  stand_hp:{startup:8,active:3,recovery:18,hitbox:{x:42,y:-122,w:44,h:28},
+    damage:40,hitstun:19,blockstun:12,pushbackHit:7,pushbackBlock:9,
+    height:'mid',hitstop:10,cancelableInto:[]},
+  crouch_lk:{startup:4,active:2,recovery:9,hitbox:{x:30,y:-42,w:44,h:26},
+    damage:14,hitstun:12,blockstun:8,pushbackHit:3,pushbackBlock:5,
+    height:'low',hitstop:6,cancelableInto:['hadoken']},
+  crouch_hk:{startup:7,active:3,recovery:20,hitbox:{x:28,y:-38,w:56,h:26},
+    damage:34,hitstun:16,blockstun:12,pushbackHit:5,pushbackBlock:8,
+    height:'low',hitstop:10,launches:true,cancelableInto:[]},
+  jump_atk:{startup:5,active:6,recovery:6,hitbox:{x:16,y:-104,w:44,h:56},
+    damage:30,hitstun:16,blockstun:11,pushbackHit:3,pushbackBlock:4,
+    height:'overhead',hitstop:8,cancelableInto:[]},
+  hadoken:{startup:11,active:0,recovery:30,hitstop:0,cancelableInto:[],
+    projectile:{vx:6.2,w:30,h:26,yOff:-116,damage:28,hitstun:16,blockstun:11,
+      pushbackHit:5,pushbackBlock:6,height:'mid'}},
+  shoryuken:{startup:3,active:10,recovery:34,hitbox:{x:6,y:-200,w:44,h:152},
+    damage:46,hitstun:24,blockstun:14,pushbackHit:4,pushbackBlock:8,
+    height:'mid',hitstop:12,launches:true,priority:2,invuln:{to:5},cancelableInto:[]}
+};
+
+/* ============================================================ *
+ *  Input —— 键盘采样 + 环形缓冲 + 搓招检测
+ * ============================================================ */
+const Input=(function(){
+  const raw={};
+  const KEY={
+    p1:{left:'a',right:'d',up:'w',down:'s',L:'f',H:'g'},
+    p2:{left:'arrowleft',right:'arrowright',up:'arrowup',down:'arrowdown',L:'k',H:'l'}
+  };
+  const buf={p1:[],p2:[]}, head={p1:0,p2:0};
+  for(const p of ['p1','p2'])
+    for(let i=0;i<BUF;i++) buf[p].push({dir:5,L:false,H:false,up:false,edgeL:false,edgeH:false,edgeUp:false});
+  let startEdge=false, p2Toggle=false, debugFlag=false, digit=0;
+
+  window.addEventListener('keydown',e=>{
+    const k=e.key.toLowerCase(); raw[k]=true;
+    if(k==='enter'||k===' ') startEdge=true;
+    if(k==='p') p2Toggle=true;
+    if(k==='b') debugFlag=!debugFlag;
+    if(k==='1'||k==='2'||k==='3') digit=+k;
+    if(['arrowup','arrowdown','arrowleft','arrowright',' '].includes(k)) e.preventDefault();
+  });
+  window.addEventListener('keyup',e=>{ raw[e.key.toLowerCase()]=false; });
+
+  const down=k=>!!raw[k];
+  function sampleDir(p,facing){
+    const m=KEY[p], l=down(m.left), r=down(m.right), u=down(m.up), d=down(m.down);
+    const rel=((r?1:0)-(l?1:0))*facing, v=(u?1:0)-(d?1:0);
+    if(v>0) return rel>0?9:rel<0?7:8;
+    if(v<0) return rel>0?3:rel<0?1:2;
+    return rel>0?6:rel<0?4:5;
+  }
+  function update(p,facing){
+    const m=KEY[p], prev=buf[p][head[p]];
+    const dir=sampleDir(p,facing), L=down(m.L), Hh=down(m.H), up=down(m.up);
+    const cur={dir,L,H:Hh,up,edgeL:L&&!prev.L,edgeH:Hh&&!prev.H,edgeUp:up&&!prev.up};
+    head[p]=(head[p]+1)%BUF; buf[p][head[p]]=cur;
+    return cur;
+  }
+  function at(p,back){ let i=(head[p]-back)%BUF; if(i<0)i+=BUF; return buf[p][i]; }
+  function loose(d,want){
+    if(d===3) return want===2||want===6;
+    if(d===1) return want===2||want===4;
+    if(d===9) return want===6||want===8;
+    if(d===7) return want===4||want===8;
+    return false;
+  }
+  function matchMotion(p,seq,win){
+    // 锚点:招式的"结尾方向"必须是按键瞬间的当前方向(允许 1 帧滞后)。
+    // 波动以 →(6) 结尾、升龙以 ↘(3) 结尾 —— 借此区分二者,
+    // 避免"向前走(6)残留"与波动的 ↓↘ 凑成升龙 6,2,3 的误判。
+    const lastEl=seq[seq.length-1];
+    let start=-1;
+    for(let i=0;i<2;i++){ const f=at(p,i); if(f.dir===lastEl||loose(f.dir,lastEl)){ start=i; break; } }
+    if(start<0) return false;
+    let need=seq.length-2;
+    if(need<0) return true;
+    for(let i=start+1;i<win;i++){ const f=at(p,i), want=seq[need];
+      if(f.dir===want||loose(f.dir,want)){ if(--need<0) return true; } }
+    return false;
+  }
+  function checkMotion(p,name){
+    if(name==='dp')  return matchMotion(p,[6,2,3],14);
+    if(name==='qcf') return matchMotion(p,[2,3,6],MOTION_WIN);
+    return false;
+  }
+  return {
+    update, checkMotion,
+    consumeStart(){const s=startEdge;startEdge=false;return s;},
+    consumeP2Toggle(){const s=p2Toggle;p2Toggle=false;return s;},
+    consumeDigit(){const d=digit;digit=0;return d;},
+    debug(){return debugFlag;}
+  };
+})();
+
+/* ============================================================ *
+ *  几何 / 碰撞
+ * ============================================================ */
+function toWorld(f,box){
+  const wx=f.facing>0 ? f.x+box.x : f.x-(box.x+box.w);
+  return {x:wx, y:f.y+box.y, w:box.w, h:box.h};
+}
+const overlap=(a,b)=>a.x<b.x+b.w && b.x<a.x+a.w && a.y<b.y+b.h && b.y<a.y+a.h;
+
+function isCrouchy(f){
+  if(f.state===S.CROUCH||f.state===S.WAKEUP) return true;
+  if(f.state===S.ATTACK && (f.attackId==='crouch_lk'||f.attackId==='crouch_hk')) return true;
+  if(f.grounded && f.crouchHeld &&
+     (f.state===S.IDLE||f.state===S.WALK_FWD||f.state===S.WALK_BACK)) return true;
+  return false;
+}
+function hurtboxes(f){
+  if(f.state===S.KNOCKDOWN) return [];                       // 倒地无敌
+  if(f.state===S.WAKEUP && f.stateFrame<=6) return [];       // 起身无敌帧
+  if(f.state===S.ATTACK && f.invulnUntil>=0 && f.stateFrame<=f.invulnUntil) return []; // 升龙起手无敌
+  if(!f.grounded) return [ toWorld(f,{x:-18,y:-150,w:36,h:128}) ];
+  if(isCrouchy(f))  return [ toWorld(f,{x:-22,y:-72,w:44,h:72}) ];
+  return [ toWorld(f,{x:-20,y:-156,w:40,h:64}),              // 上身
+           toWorld(f,{x:-20,y:-96,w:40,h:96}) ];             // 下身
+}
+function activeHitbox(f){
+  if(f.state!==S.ATTACK) return null;
+  const fd=FrameData[f.attackId];
+  if(!fd.hitbox || f.hasHit) return null;
+  const sf=f.stateFrame;
+  if(sf<fd.startup || sf>=fd.startup+fd.active) return null;
+  return toWorld(f,fd.hitbox);
+}
+
+/* ============================================================ *
+ *  状态机辅助
+ * ============================================================ */
+function setState(f,st){
+  f.state=st; f.stateFrame=0; f.attackId=null;
+  f.hasHit=false; f.canCancel=false; f.invulnUntil=-1;
+}
+const isNeutralGrounded=f=>f.grounded &&
+  (f.state===S.IDLE||f.state===S.WALK_FWD||f.state===S.WALK_BACK||f.state===S.CROUCH);
+
+function startAttack(f,id){ setState(f,S.ATTACK); f.attackId=id; f.spawnedProj=false; }
+function startSpecial(f,name){
+  setState(f,S.ATTACK); f.attackId=name; f.spawnedProj=false;
+  const fd=FrameData[name]; f.invulnUntil = fd.invuln ? fd.invuln.to : -1;
+}
+function startJump(f,rel){ setState(f,S.JUMP_RISE); f.grounded=false; f.vy=-JUMP_V; f.vx=rel*f.facing*JUMP_H; f.airAtk=false; }
+
+function endAttack(f){
+  if(f.grounded) setState(f, f.crouchHeld?S.CROUCH:S.IDLE);
+  else setState(f,S.JUMP_FALL);
+  if(f.grounded) f.vx=0;
+}
+const canCancelNow=(f,fd)=> f.stateFrame>=fd.startup &&
+  f.stateFrame<=fd.startup+fd.active+fd.recovery-2;
+
+/* ============================================================ *
+ *  控制(玩家/AI 共用同一管线)
+ * ============================================================ */
+function neutralControl(f,cmd){
+  const d=cmd.dir;
+  const back=(d===4||d===1||d===7), fwd=(d===6||d===3||d===9), down=(d===1||d===2||d===3);
+  if(cmd.special){ startSpecial(f,cmd.special); return; }
+  if(cmd.attackH){ startAttack(f, down?'crouch_hk':'stand_hp'); return; }
+  if(cmd.attackL){ startAttack(f, down?'crouch_lk':'stand_lp'); return; }
+  if(cmd.jumpEdge && f.grounded){ startJump(f, fwd?1:back?-1:0); return; }
+  if(down){ if(f.state!==S.CROUCH) setState(f,S.CROUCH); f.vx=0; return; }
+  if(fwd){ if(f.state!==S.WALK_FWD) setState(f,S.WALK_FWD); f.vx=WALK*f.facing; return; }
+  if(back){ if(f.state!==S.WALK_BACK) setState(f,S.WALK_BACK); f.vx=-WALK*f.facing; return; }
+  if(f.state!==S.IDLE) setState(f,S.IDLE); f.vx=0;
+}
+function airControl(f,cmd){
+  if((cmd.attackL||cmd.attackH) && !f.airAtk){ f.airAtk=true; startAttack(f,'jump_atk'); }
+}
+function attackControl(f,cmd){
+  const fd=FrameData[f.attackId], sf=f.stateFrame;
+  if(f.attackId==='hadoken' && sf===fd.startup && !f.spawnedProj){ spawnProjectile(f); f.spawnedProj=true; }
+  if(f.canCancel && cmd.special && fd.cancelableInto.indexOf(cmd.special)>=0 && canCancelNow(f,fd)){
+    startSpecial(f,cmd.special); return;
+  }
+  if(sf>=fd.startup+fd.active+fd.recovery) endAttack(f);
+}
+function stunControl(f){
+  if(f.grounded) f.vx*=0.86;
+  if(f.state===S.HITSTUN){
+    if(f.launched) return;                         // 等落地 → 倒地
+    if(f.stateFrame>=f.stunDur) setState(f, f.crouchHeld?S.CROUCH:S.IDLE);
+  }else{
+    if(f.stateFrame>=f.stunDur) setState(f, f.crouchHeld?S.CROUCH:S.IDLE);
+  }
+}
+function controlFighter(f,cmd){
+  switch(f.state){
+    case S.IDLE: case S.WALK_FWD: case S.WALK_BACK: case S.CROUCH: neutralControl(f,cmd); break;
+    case S.JUMP_RISE: case S.JUMP_FALL: airControl(f,cmd); break;
+    case S.ATTACK: attackControl(f,cmd); break;
+    case S.HITSTUN: case S.BLOCKSTUN: stunControl(f); break;
+    case S.KNOCKDOWN: if(f.stateFrame>=28) setState(f,S.WAKEUP); break;
+    case S.WAKEUP: if(f.stateFrame>=12) setState(f,S.IDLE); break;
+  }
+}
+
+/* ============================================================ *
+ *  物理
+ * ============================================================ */
+function land(f){
+  f.grounded=true; f.vy=0; f.y=GROUND_Y;
+  if(f.launched){ f.launched=false; setState(f,S.KNOCKDOWN); f.vx=0; }
+  else if(f.state===S.JUMP_RISE||f.state===S.JUMP_FALL||f.state===S.ATTACK){ setState(f,S.IDLE); f.vx=0; }
+}
+function applyPhysics(f){
+  if(!f.grounded){
+    f.vy+=GRAVITY; f.y+=f.vy; f.x+=f.vx;
+    if(f.state===S.JUMP_RISE && f.vy>=0) f.state=S.JUMP_FALL;
+    if(f.y>=GROUND_Y){ f.y=GROUND_Y; land(f); }
+  }else{
+    f.x+=f.vx;
+  }
+  f.x=clamp(f.x,STAGE_L,STAGE_R);
+}
+function separateFighters(){
+  const [a,b]=game.fighters, dx=a.x-b.x, min=BODY_HALF*2;
+  if(Math.abs(dx)<min){
+    const push=(min-Math.abs(dx))/2, s=dx>=0?1:-1;
+    a.x+=push*s; b.x-=push*s;
+    a.x=clamp(a.x,STAGE_L,STAGE_R); b.x=clamp(b.x,STAGE_L,STAGE_R);
+  }
+}
+
+/* ============================================================ *
+ *  命中结算 + trades
+ * ============================================================ */
+function isBlocking(d,height){
+  const dr=d.inputDir, back=(dr===4||dr===1||dr===7);
+  if(!back||!d.grounded) return false;
+  if(!(d.state===S.IDLE||d.state===S.WALK_FWD||d.state===S.WALK_BACK||
+       d.state===S.CROUCH||d.state===S.BLOCKSTUN)) return false;
+  const crouch=(dr===1||dr===2||dr===3);
+  if(height==='low') return crouch;
+  if(height==='overhead') return !crouch;
+  return true;                                  // mid 站蹲皆可
+}
+function applyDamage(def,p,dir){
+  const blocked=isBlocking(def,p.height);
+  def.hitstopTimer=Math.max(def.hitstopTimer,p.hitstop);
+  if(blocked){
+    setState(def,S.BLOCKSTUN); def.stunDur=p.blockstun;
+    def.vx=dir*p.pushbackBlock; def.blockFlash=4;
+    Juice.shake=Math.max(Juice.shake,3);
+    return true;
+  }
+  def.hp=Math.max(0,def.hp-p.damage);
+  setState(def,S.HITSTUN); def.stunDur=p.hitstun;
+  if(p.launches){ def.launched=true; def.grounded=false; def.vy=-LAUNCH_VY; def.vx=dir*3; }
+  else { def.launched=false; def.vx=dir*p.pushbackHit; }
+  def.flash=4;
+  Juice.onHit(def.x, def.y-92, p);
+  return false;
+}
+function resolveHit(att,def){
+  const fd=FrameData[att.attackId];
+  att.hasHit=true; att.hitstopTimer=Math.max(att.hitstopTimer,fd.hitstop);
+  applyDamage(def,fd,att.facing);
+  att.canCancel=true;                          // 命中/格挡确认 → 开取消窗
+}
+function resolveProj(proj,def){
+  const pr=proj;
+  applyDamage(def,{height:pr.height,damage:pr.damage,hitstun:pr.hitstun,blockstun:pr.blockstun,
+    pushbackHit:pr.pushbackHit,pushbackBlock:pr.pushbackBlock,launches:false,hitstop:8}, proj.facing);
+  proj.dead=true;
+}
+function combatTick(){
+  const [p1,p2]=game.fighters;
+  const h1=activeHitbox(p1), h2=activeHitbox(p2);
+  const hb1=hurtboxes(p1), hb2=hurtboxes(p2);
+  const p1hits=!!h1 && hb2.some(b=>overlap(h1,b));
+  const p2hits=!!h2 && hb1.some(b=>overlap(h2,b));
+  if(p1hits && p2hits){
+    const pr1=FrameData[p1.attackId].priority||0, pr2=FrameData[p2.attackId].priority||0;
+    if(pr1===pr2){ resolveHit(p1,p2); resolveHit(p2,p1); }   // trade，各扣血
+    else if(pr1>pr2) resolveHit(p1,p2);
+    else resolveHit(p2,p1);
+  }else if(p1hits) resolveHit(p1,p2);
+  else if(p2hits) resolveHit(p2,p1);
+  // 投射物
+  for(const proj of game.projectiles){
+    if(proj.dead) continue;
+    const target = proj.owner===p1 ? p2 : p1;
+    const box={x:proj.x-proj.w/2,y:proj.y-proj.h/2,w:proj.w,h:proj.h};
+    if(hurtboxes(target).some(b=>overlap(box,b))) resolveProj(proj,target);
+  }
+}
+
+/* ============================================================ *
+ *  投射物
+ * ============================================================ */
+function spawnProjectile(f){
+  const p=FrameData.hadoken.projectile;
+  if(game.projectiles.some(q=>q.owner===f && !q.dead)) return; // 同时只一发
+  game.projectiles.push({owner:f, x:f.x+f.facing*42, y:f.y+p.yOff, vx:p.vx*f.facing,
+    w:p.w,h:p.h, damage:p.damage,hitstun:p.hitstun,blockstun:p.blockstun,
+    pushbackHit:p.pushbackHit,pushbackBlock:p.pushbackBlock,height:p.height,
+    facing:f.facing, life:80, dead:false, t:0});
+}
+function updateProjectiles(){
+  for(let i=game.projectiles.length-1;i>=0;i--){
+    const p=game.projectiles[i]; p.x+=p.vx; p.t++; p.life--;
+    if(p.dead||p.life<=0||p.x<-50||p.x>W+50) game.projectiles.splice(i,1);
+  }
+}
+
+/* ============================================================ *
+ *  AI —— 反应式，产出与玩家相同的指令
+ * ============================================================ */
+const AI=(function(){
+  function cmdFor(f,fresh){
+    const c={dir:5,jumpEdge:false,attackL:false,attackH:false,special:null};
+    switch(f.aiIntent){
+      case 'approach': c.dir=6; break;
+      case 'retreat':  c.dir=4; break;
+      case 'block':    c.dir=4; break;
+      case 'crouchL':  c.dir=2; c.attackL=fresh; break;
+      case 'attackL':  c.attackL=fresh; break;
+      case 'attackH':  c.attackH=fresh; break;
+      case 'hadoken':  c.special=fresh?'hadoken':null; break;
+      case 'shoryuken':c.special=fresh?'shoryuken':null; break;
+    }
+    return c;
+  }
+  function think(f,foe){
+    if(f.aiReact>0){ f.aiReact--; return cmdFor(f,false); }
+    const dist=Math.abs(f.x-foe.x), foeAtt=(foe.state===S.ATTACK);
+    let it='retreat';
+    if(foeAtt && dist<120 && Math.random()<f.aiBlock) it='block';
+    else if(f.state===S.WAKEUP && dist<90 && Math.random()<f.aiReversal) it='shoryuken';
+    else if(dist>270){ it=Math.random()<0.55?'hadoken':'approach'; }
+    else if(dist>120){ const x=Math.random(); it=x<0.42?'approach':x<0.62?'retreat':x<0.82?'attackH':'hadoken'; }
+    else { const x=Math.random(); it=x<0.34?'attackL':x<0.58?'crouchL':x<0.8?'block':'shoryuken'; }
+    f.aiIntent=it;
+    f.aiReact=f.aiBaseReact+Math.floor(Math.random()*f.aiJitter);
+    return cmdFor(f,true);
+  }
+  return {think};
+})();
+function setDifficulty(n){
+  const f=game.fighters[1];
+  if(n===1){ f.aiBaseReact=16; f.aiJitter=12; f.aiBlock=0.40; f.aiReversal=0.20; game.aiDiff='EASY'; }
+  if(n===2){ f.aiBaseReact=9;  f.aiJitter=8;  f.aiBlock=0.60; f.aiReversal=0.40; game.aiDiff='NORMAL'; }
+  if(n===3){ f.aiBaseReact=4;  f.aiJitter=5;  f.aiBlock=0.82; f.aiReversal=0.62; game.aiDiff='HARD'; }
+}
+
+/* ============================================================ *
+ *  玩家指令
+ * ============================================================ */
+function playerCommand(f){
+  const cur=Input.update(f.player,f.facing);
+  let special=null;
+  if(cur.edgeL||cur.edgeH){
+    if(Input.checkMotion(f.player,'dp')) special='shoryuken';
+    else if(Input.checkMotion(f.player,'qcf')) special='hadoken';
+  }
+  return {dir:cur.dir, jumpEdge:cur.edgeUp, attackL:cur.edgeL, attackH:cur.edgeH, special};
+}
+
+/* ============================================================ *
+ *  单角色 update
+ * ============================================================ */
+function updateFighter(f,foe){
+  if(f.hitstopTimer>0){ f.hitstopTimer--; return; }     // 冻结帧
+  if(isNeutralGrounded(f)) f.facing = foe.x>=f.x?1:-1;
+  const cmd = f.isAI ? AI.think(f,foe) : playerCommand(f);
+  f.inputDir=cmd.dir;
+  f.crouchHeld=(cmd.dir===1||cmd.dir===2||cmd.dir===3);
+  if(f.flash>0)f.flash--; if(f.blockFlash>0)f.blockFlash--;
+  controlFighter(f,cmd);
+  applyPhysics(f);
+  f.stateFrame++;
+}
+
+/* ============================================================ *
+ *  比赛管理
+ * ============================================================ */
+const Match={round:1,p1Wins:0,p2Wins:0,timer:60*60,phase:'intro',introTimer:110,
+  freeze:0,koTimer:0,roundWinner:null,matchWinner:null};
+function resetRound(){
+  const [a,b]=game.fighters;
+  a.x=320; b.x=640; a.facing=1; b.facing=-1;
+  for(const f of [a,b]){
+    f.y=GROUND_Y; f.vx=0; f.vy=0; f.grounded=true; f.hp=MAXHP;
+    f.state=S.IDLE; f.stateFrame=0; f.attackId=null; f.hitstopTimer=0;
+    f.hasHit=false; f.canCancel=false; f.launched=false; f.invulnUntil=-1;
+    f.flash=0; f.blockFlash=0; f.stunDur=0; f.spawnedProj=false; f.airAtk=false;
+    f.aiReact=0; f.aiIntent='retreat';
+  }
+  game.projectiles.length=0;
+  Match.phase='intro'; Match.introTimer=110; Match.timer=60*60;
+}
+function endRound(){
+  const [a,b]=game.fighters;
+  let w=null;
+  if(a.hp>b.hp) w='P1'; else if(b.hp>a.hp) w='P2';
+  if(w==='P1') Match.p1Wins++; else if(w==='P2') Match.p2Wins++;
+  Match.roundWinner=w; Match.phase='roundEnd'; Match.freeze=150;
+}
+function nextRound(){
+  if(Match.p1Wins>=2||Match.p2Wins>=2){
+    Match.phase='matchEnd'; Match.matchWinner=Match.p1Wins>=2?'P1':'P2';
+  }else{ Match.round++; resetRound(); }
+}
+function resetMatch(){ Match.p1Wins=0; Match.p2Wins=0; Match.round=1; Match.matchWinner=null; resetRound(); }
+function matchTick(){
+  const [p1,p2]=game.fighters;
+  switch(Match.phase){
+    case 'intro': if(--Match.introTimer<=0) Match.phase='fight'; break;
+    case 'fight':
+      if(Match.timer>0) Match.timer--;
+      if(p1.hp<=0||p2.hp<=0||Match.timer<=0){ Match.phase='ko'; Match.koTimer=40; game.koSlow=40; }
+      break;
+    case 'ko': if(--Match.koTimer<=0) endRound(); break;
+    case 'roundEnd': if(--Match.freeze<=0) nextRound(); break;
+    case 'matchEnd': break;
+  }
+}
+
+/* ============================================================ *
+ *  Juice
+ * ============================================================ */
+const Juice=(function(){
+  let shake=0; const parts=[];
+  function onHit(x,y,p){
+    shake=Math.max(shake, p.damage>30?9:5);
+    const n=p.damage>30?9:6;
+    for(let i=0;i<n;i++){
+      const a=(i/n)*Math.PI*2;
+      parts.push({x,y,vx:Math.cos(a)*(1.5+Math.random()*2.6),
+        vy:Math.sin(a)*(1.5+Math.random()*2.6)-1, life:13+Math.random()*7});
+    }
+  }
+  function update(){
+    if(shake>0){ shake*=0.85; if(shake<0.3) shake=0; }
+    for(let i=parts.length-1;i>=0;i--){ const q=parts[i];
+      q.x+=q.vx; q.y+=q.vy; q.vy+=0.28; if(--q.life<=0) parts.splice(i,1); }
+  }
+  function render(ctx){
+    for(const q of parts){
+      ctx.globalAlpha=clamp(q.life/18,0,1);
+      ctx.fillStyle='#ffd45a';
+      ctx.beginPath(); ctx.arc(q.x,q.y,3,0,7); ctx.fill();
+    }
+    ctx.globalAlpha=1;
+  }
+  return {onHit,update,render, get shake(){return shake;}, set shake(v){shake=v;}};
+})();
+
+/* ============================================================ *
+ *  火柴人骨架 —— 关节坐标(朝右本地坐标, 脚底为原点, 上为负)
+ * ============================================================ */
+const BASE={
+  head:{x:2,y:-150}, neck:{x:0,y:-128}, pelvis:{x:0,y:-78},
+  shoulderL:{x:-13,y:-124}, elbowL:{x:-18,y:-104}, handL:{x:-16,y:-86},
+  shoulderR:{x:13,y:-124},  elbowR:{x:18,y:-104},  handR:{x:18,y:-86},
+  hipL:{x:-10,y:-78}, kneeL:{x:-12,y:-40}, footL:{x:-13,y:0},
+  hipR:{x:10,y:-78},  kneeR:{x:12,y:-40},  footR:{x:13,y:0}
+};
+function mk(over){
+  const o={};
+  for(const k in BASE) o[k]={x:BASE[k].x,y:BASE[k].y};
+  if(over) for(const k in over) o[k]={x:over[k].x,y:over[k].y};
+  return o;
+}
+const POSES={
+  crouch: mk({pelvis:{x:0,y:-54}, neck:{x:0,y:-92}, head:{x:3,y:-112},
+    shoulderL:{x:-13,y:-90}, shoulderR:{x:13,y:-90}, elbowL:{x:-16,y:-74}, elbowR:{x:16,y:-74},
+    handL:{x:-14,y:-60}, handR:{x:14,y:-60}, hipL:{x:-12,y:-54}, hipR:{x:12,y:-54},
+    kneeL:{x:-20,y:-28}, kneeR:{x:20,y:-28}, footL:{x:-22,y:0}, footR:{x:22,y:0}}),
+  jump: mk({pelvis:{x:0,y:-92}, hipL:{x:-9,y:-92}, hipR:{x:9,y:-92},
+    kneeL:{x:-14,y:-66}, kneeR:{x:14,y:-66}, footL:{x:-10,y:-40}, footR:{x:12,y:-40},
+    neck:{x:0,y:-140}, head:{x:2,y:-160}}),
+  punch_windup: mk({shoulderR:{x:11,y:-124}, elbowR:{x:4,y:-116}, handR:{x:8,y:-108},
+    neck:{x:-3,y:-128}, head:{x:-2,y:-150}}),
+  punch_l: mk({shoulderR:{x:13,y:-122}, elbowR:{x:30,y:-114}, handR:{x:48,y:-110},
+    neck:{x:2,y:-128}, head:{x:6,y:-150}}),
+  punch_h: mk({shoulderR:{x:15,y:-120}, elbowR:{x:40,y:-112}, handR:{x:66,y:-108},
+    neck:{x:4,y:-126}, head:{x:10,y:-148}, footR:{x:20,y:0}, kneeR:{x:16,y:-40}}),
+  crouch_kick: mk({pelvis:{x:0,y:-56}, neck:{x:-4,y:-94}, head:{x:-2,y:-114},
+    hipR:{x:8,y:-56}, kneeR:{x:26,y:-44}, footR:{x:56,y:-30},
+    hipL:{x:-12,y:-56}, kneeL:{x:-18,y:-28}, footL:{x:-22,y:0},
+    handR:{x:6,y:-72}, handL:{x:-14,y:-72}}),
+  jump_atk: mk({pelvis:{x:0,y:-92}, hipR:{x:9,y:-92}, kneeR:{x:20,y:-74}, footR:{x:42,y:-58},
+    kneeL:{x:-12,y:-70}, footL:{x:-10,y:-48}, shoulderR:{x:14,y:-122}, elbowR:{x:24,y:-108},
+    handR:{x:34,y:-96}, neck:{x:0,y:-140}, head:{x:4,y:-160}}),
+  hadoken_windup: mk({shoulderR:{x:10,y:-122}, elbowR:{x:0,y:-108}, handR:{x:-8,y:-96},
+    shoulderL:{x:-13,y:-120}, elbowL:{x:-18,y:-104}, handL:{x:-12,y:-92},
+    neck:{x:-3,y:-128}, head:{x:-3,y:-150}}),
+  hadoken: mk({shoulderR:{x:14,y:-118}, elbowR:{x:26,y:-106}, handR:{x:44,y:-98},
+    shoulderL:{x:6,y:-118}, elbowL:{x:22,y:-106}, handL:{x:38,y:-100},
+    neck:{x:3,y:-126}, head:{x:8,y:-148}}),
+  shoryuken: mk({shoulderR:{x:9,y:-130}, elbowR:{x:16,y:-160}, handR:{x:20,y:-196},
+    neck:{x:2,y:-132}, head:{x:5,y:-156}, hipR:{x:9,y:-78}, kneeR:{x:16,y:-58}, footR:{x:14,y:-28},
+    footL:{x:-14,y:0}}),
+  hitstun: mk({head:{x:-14,y:-146}, neck:{x:-7,y:-126}, shoulderR:{x:9,y:-122}, elbowR:{x:6,y:-104},
+    handR:{x:2,y:-88}, shoulderL:{x:-15,y:-122}, elbowL:{x:-20,y:-104}, handL:{x:-22,y:-88}}),
+  block: mk({neck:{x:-4,y:-128}, head:{x:-6,y:-150}, shoulderR:{x:10,y:-122}, elbowR:{x:16,y:-110},
+    handR:{x:18,y:-126}, shoulderL:{x:-8,y:-120}, elbowL:{x:6,y:-110}, handL:{x:10,y:-124},
+    kneeL:{x:-13,y:-38}, kneeR:{x:11,y:-38}}),
+  crouch_block: mk({pelvis:{x:0,y:-54}, neck:{x:-4,y:-92}, head:{x:-6,y:-112},
+    shoulderR:{x:9,y:-90}, elbowR:{x:14,y:-80}, handR:{x:16,y:-94},
+    shoulderL:{x:-10,y:-90}, elbowL:{x:2,y:-80}, handL:{x:8,y:-92},
+    hipL:{x:-12,y:-54}, hipR:{x:12,y:-54}, kneeL:{x:-20,y:-28}, kneeR:{x:20,y:-28},
+    footL:{x:-22,y:0}, footR:{x:22,y:0}}),
+  knockdown: mk({head:{x:-48,y:-14}, neck:{x:-32,y:-13}, pelvis:{x:0,y:-12},
+    shoulderL:{x:-28,y:-18}, shoulderR:{x:-26,y:-9}, elbowL:{x:-38,y:-24}, elbowR:{x:-32,y:-3},
+    handL:{x:-48,y:-28}, handR:{x:-40,y:-2}, hipL:{x:6,y:-12}, hipR:{x:8,y:-13},
+    kneeL:{x:28,y:-12}, kneeR:{x:30,y:-15}, footL:{x:50,y:-9}, footR:{x:52,y:-13}})
+};
+function idlePose(f){
+  const p=mk(); const b=Math.sin(f.stateFrame*0.06)*1.6;
+  p.neck.y+=b; p.head.y+=b; p.pelvis.y+=b*0.5;
+  p.handL.y+=b*0.6; p.handR.y+=b*0.6;
+  return p;
+}
+function walkPose(f){
+  const p=mk(); const s=Math.sin(f.stateFrame*0.28)*7;
+  p.footR.x+=s; p.kneeR.x+=s*0.5; p.footL.x-=s; p.kneeL.x-=s*0.5;
+  p.handR.x+=s*0.3; p.handL.x-=s*0.3;
+  return p;
+}
+function attackPose(f){
+  const fd=FrameData[f.attackId], sf=f.stateFrame, active=sf>=fd.startup;
+  switch(f.attackId){
+    case 'stand_lp': return active?POSES.punch_l:POSES.punch_windup;
+    case 'stand_hp': return active?POSES.punch_h:POSES.punch_windup;
+    case 'crouch_lk':return active?POSES.crouch_kick:POSES.crouch;
+    case 'crouch_hk':return active?POSES.crouch_kick:POSES.crouch;
+    case 'jump_atk': return POSES.jump_atk;
+    case 'hadoken':  return sf<fd.startup?POSES.hadoken_windup:POSES.hadoken;
+    case 'shoryuken':return POSES.shoryuken;
+  }
+  return mk();
+}
+function poseFor(f){
+  const back=(f.inputDir===4||f.inputDir===1||f.inputDir===7);
+  switch(f.state){
+    case S.CROUCH:    return back?POSES.crouch_block:POSES.crouch;
+    case S.JUMP_RISE: case S.JUMP_FALL: return POSES.jump;
+    case S.HITSTUN:   return f.launched?POSES.knockdown:POSES.hitstun;
+    case S.BLOCKSTUN: return isCrouchy(f)?POSES.crouch_block:POSES.block;
+    case S.KNOCKDOWN: return POSES.knockdown;
+    case S.WAKEUP:    return POSES.crouch;
+    case S.ATTACK:    return attackPose(f);
+    case S.WALK_FWD:  case S.WALK_BACK: return back?POSES.block:walkPose(f);
+    default:          return back?POSES.block:idlePose(f);
+  }
+}
+
+/* ============================================================ *
+ *  渲染
+ * ============================================================ */
+function drawBackground(ctx){
+  const g=ctx.createLinearGradient(0,0,0,GROUND_Y);
+  g.addColorStop(0,'#1b2440'); g.addColorStop(0.6,'#2a2740'); g.addColorStop(1,'#3a2c3a');
+  ctx.fillStyle=g; ctx.fillRect(0,0,W,GROUND_Y);
+  // 远景方块(纯装饰)
+  ctx.fillStyle='rgba(255,255,255,0.04)';
+  for(let i=0;i<7;i++){ const bw=70+i*9, bx=40+i*128, bh=90+((i*53)%120); ctx.fillRect(bx,GROUND_Y-bh,bw,bh); }
+  // 地面
+  const fg=ctx.createLinearGradient(0,GROUND_Y,0,H);
+  fg.addColorStop(0,'#26303f'); fg.addColorStop(1,'#161c26');
+  ctx.fillStyle=fg; ctx.fillRect(0,GROUND_Y,W,H-GROUND_Y);
+  ctx.strokeStyle='rgba(255,255,255,0.12)'; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.moveTo(0,GROUND_Y+1); ctx.lineTo(W,GROUND_Y+1); ctx.stroke();
+}
+function drawShadow(ctx,f){
+  const air=clamp((GROUND_Y-f.y)/260,0,1), r=26*(1-air*0.55);
+  ctx.fillStyle='rgba(0,0,0,'+(0.34*(1-air*0.5))+')';
+  ctx.beginPath(); ctx.ellipse(f.x,GROUND_Y+6,r,r*0.32,0,0,7); ctx.fill();
+}
+function drawSkeleton(ctx,f){
+  const p=poseFor(f), white=(f.flash>0)||(f.blockFlash>0);
+  ctx.save();
+  ctx.translate(Math.round(f.x),Math.round(f.y));
+  ctx.scale(f.facing,1);
+  ctx.strokeStyle=white?'#ffffff':f.color;
+  ctx.lineWidth=white?7:5; ctx.lineCap='round'; ctx.lineJoin='round';
+  const seg=(a,b)=>{ctx.beginPath();ctx.moveTo(p[a].x,p[a].y);ctx.lineTo(p[b].x,p[b].y);ctx.stroke();};
+  seg('neck','pelvis'); seg('shoulderL','shoulderR'); seg('hipL','hipR');
+  seg('shoulderL','elbowL'); seg('elbowL','handL');
+  seg('shoulderR','elbowR'); seg('elbowR','handR');
+  seg('hipL','kneeL'); seg('kneeL','footL');
+  seg('hipR','kneeR'); seg('kneeR','footR');
+  seg('neck','head');
+  ctx.beginPath(); ctx.arc(p.head.x,p.head.y,11,0,7); ctx.stroke();
+  ctx.restore();
+}
+function drawProjectiles(ctx){
+  for(const p of game.projectiles){
+    const col=p.owner.color;
+    ctx.save();
+    ctx.globalAlpha=0.35; ctx.fillStyle=col;
+    ctx.beginPath(); ctx.ellipse(p.x-p.vx*2,p.y,p.w*0.7,p.h*0.42,0,0,7); ctx.fill();
+    ctx.globalAlpha=1;
+    const g=ctx.createRadialGradient(p.x,p.y,2,p.x,p.y,p.w*0.7);
+    g.addColorStop(0,'#ffffff'); g.addColorStop(0.4,col); g.addColorStop(1,'rgba(0,0,0,0)');
+    ctx.fillStyle=g; ctx.beginPath(); ctx.arc(p.x,p.y,p.w*0.7,0,7); ctx.fill();
+    ctx.restore();
+  }
+}
+function drawDebug(ctx){
+  for(const f of game.fighters){
+    ctx.strokeStyle='#36d6ff'; ctx.lineWidth=1.5;
+    for(const b of hurtboxes(f)) ctx.strokeRect(b.x,b.y,b.w,b.h);
+    const h=activeHitbox(f);
+    if(h){ ctx.fillStyle='rgba(255,60,60,0.28)'; ctx.fillRect(h.x,h.y,h.w,h.h);
+      ctx.strokeStyle='#ff3c3c'; ctx.strokeRect(h.x,h.y,h.w,h.h); }
+  }
+  ctx.strokeStyle='#ffd45a';
+  for(const p of game.projectiles) ctx.strokeRect(p.x-p.w/2,p.y-p.h/2,p.w,p.h);
+}
+function drawBar(ctx,x,y,w,h,ratio,right){
+  ratio=clamp(ratio,0,1);
+  ctx.fillStyle='#10141c'; ctx.fillRect(x-2,y-2,w+4,h+4);
+  ctx.fillStyle='#2a2030'; ctx.fillRect(x,y,w,h);
+  const col = ratio>0.4?'#57c96a' : ratio>0.2?'#e0b14a' : '#e0564a';
+  const fw=w*ratio;
+  ctx.fillStyle=col;
+  ctx.fillRect(right?x+w-fw:x, y, fw, h);
+  ctx.strokeStyle='rgba(255,255,255,0.85)'; ctx.lineWidth=2; ctx.strokeRect(x,y,w,h);
+}
+function drawPips(ctx,x,y,wins,right){
+  for(let i=0;i<2;i++){
+    const px = right ? x-i*22 : x+i*22;
+    ctx.fillStyle = i<wins ? '#ffd45a' : '#2c3340';
+    ctx.strokeStyle='rgba(255,255,255,0.5)'; ctx.lineWidth=1.5;
+    ctx.beginPath(); ctx.arc(px,y,7,0,7); ctx.fill(); ctx.stroke();
+  }
+}
+function centerText(ctx,txt,y,size,col){
+  ctx.fillStyle=col||'#fff'; ctx.font='800 '+size+'px -apple-system,Segoe UI,sans-serif';
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.lineWidth=4; ctx.strokeStyle='rgba(0,0,0,0.55)';
+  ctx.strokeText(txt,W/2,y); ctx.fillText(txt,W/2,y);
+  ctx.textAlign='left'; ctx.textBaseline='alphabetic';
+}
+function drawUI(ctx){
+  const [p1,p2]=game.fighters, bw=388, bh=22, by=26;
+  drawBar(ctx,28,by,bw,bh,p1.hp/MAXHP,false);
+  drawBar(ctx,W-28-bw,by,bw,bh,p2.hp/MAXHP,true);
+  ctx.font='700 15px -apple-system,Segoe UI,sans-serif';
+  ctx.fillStyle='#cfe0ff'; ctx.fillText('P1',28,by+bh+18);
+  ctx.textAlign='right'; ctx.fillStyle='#ffd0cf';
+  ctx.fillText(p2.isAI?('P2  AI · '+game.aiDiff):'P2',W-28,by+bh+18); ctx.textAlign='left';
+  drawPips(ctx,28+10,by+bh+30,Match.p1Wins,false);
+  drawPips(ctx,W-28-10,by+bh+30,Match.p2Wins,true);
+  // 计时
+  const t=Math.max(0,Math.ceil(Match.timer/60));
+  ctx.fillStyle='#0c0f15'; ctx.fillRect(W/2-34,by-4,68,40); ctx.strokeStyle='#3a4660'; ctx.lineWidth=2;
+  ctx.strokeRect(W/2-34,by-4,68,40);
+  centerText(ctx,(''+t).padStart(2,'0'),by+16,26,'#ffe9a8');
+  // 横幅
+  if(Match.phase==='intro'){
+    if(Match.introTimer>40) centerText(ctx,'ROUND '+Match.round,H/2-20,52,'#ffffff');
+    else centerText(ctx,'FIGHT!',H/2-20,64,'#ffe05a');
+  }else if(Match.phase==='ko'){
+    centerText(ctx,'K.O.',H/2-20,80,'#ff5a5a');
+  }else if(Match.phase==='roundEnd'){
+    const w=Match.roundWinner;
+    centerText(ctx, w? w+' WINS THE ROUND' : 'DRAW', H/2-20, 44, '#ffffff');
+  }else if(Match.phase==='matchEnd'){
+    centerText(ctx, Match.matchWinner+'  WINS!', H/2-30, 64, '#ffe05a');
+    centerText(ctx,'Press ENTER to rematch',H/2+30,24,'#cfd6e4');
+  }
+}
+function render(){
+  const ctx=game.ctx;
+  ctx.setTransform(1,0,0,1,0,0); ctx.clearRect(0,0,W,H);
+  const sh=Juice.shake;
+  const ox=sh?(Math.random()*2-1)*sh:0, oy=sh?(Math.random()*2-1)*sh*0.5:0;
+  ctx.save(); ctx.translate(ox,oy);
+  drawBackground(ctx);
+  for(const f of game.fighters) drawShadow(ctx,f);
+  for(const f of game.fighters) drawSkeleton(ctx,f);
+  drawProjectiles(ctx);
+  Juice.render(ctx);
+  if(Input.debug()) drawDebug(ctx);
+  ctx.restore();
+  drawUI(ctx);
+}
+
+/* ============================================================ *
+ *  主循环(fixed timestep + KO 慢动作)
+ * ============================================================ */
+function update(){
+  game.frame++;
+  const [p1,p2]=game.fighters;
+  if(Input.consumeP2Toggle()){ p2.isAI=!p2.isAI; if(p2.isAI) setDifficulty(2); }
+  const d=Input.consumeDigit(); if(d) setDifficulty(d);
+
+  const sim=(Match.phase==='fight'||Match.phase==='ko');
+  if(sim){
+    updateFighter(p1,p2);
+    updateFighter(p2,p1);
+    separateFighters();
+    updateProjectiles();
+    if(p1.hitstopTimer===0 && p2.hitstopTimer===0) combatTick();
+  }else{
+    if(!p1.isAI) Input.update('p1',p1.facing);
+    if(!p2.isAI) Input.update('p2',p2.facing);
+    if(Match.phase==='matchEnd' && Input.consumeStart()) resetMatch();
+  }
+  matchTick();
+  Juice.update();
+}
+const STEP=1000/60;
+function startLoop(){
+  let acc=0, last=performance.now(), slow=0;
+  function frame(now){
+    acc+=now-last; last=now; if(acc>200) acc=200;
+    while(acc>=STEP){
+      acc-=STEP;
+      if(game.koSlow>0){ game.koSlow--; slow=(slow+1)%3; if(slow!==0) continue; }
+      update();
+    }
+    render();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+}
+
+/* ============================================================ *
+ *  启动
+ * ============================================================ */
+function makeFighter(player,x,facing,color,isAI){
+  return {player,x,y:GROUND_Y,vx:0,vy:0,facing,color,isAI,
+    state:S.IDLE,stateFrame:0,attackId:null,hp:MAXHP,hitstopTimer:0,
+    hasHit:false,canCancel:false,stunDur:0,grounded:true,launched:false,
+    invulnUntil:-1,inputDir:5,crouchHeld:false,flash:0,blockFlash:0,
+    spawnedProj:false,airAtk:false,
+    aiReact:0,aiIntent:'retreat',aiBaseReact:9,aiJitter:8,aiBlock:0.6,aiReversal:0.4};
+}
+const canvas=document.getElementById('game');
+const game={
+  ctx:canvas.getContext('2d'), frame:0, projectiles:[], koSlow:0, aiDiff:'NORMAL',
+  fighters:[ makeFighter('p1',320, 1,'#3da9fc',false),
+             makeFighter('p2',640,-1,'#ef5d60',true) ]
+};
+setDifficulty(2);
+startLoop();
+})();
+</script>
+</body>
+</html>
